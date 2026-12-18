@@ -1,0 +1,289 @@
+#!/usr/bin/env bash
+# claw: OpenClaw in Docker, connected to every MCP server in mcp.json (each in its own container).
+#
+#   ./claw up                      set up / start / apply changes (safe to re-run any time)
+#   ./claw down                    stop everything (settings and data are kept)
+#   ./claw status                  containers and MCP servers
+#   ./claw logs [SERVICE] [-f]     e.g. ./claw logs openclaw -f, ./claw logs mcp-fetch
+#
+#   ./claw add NAME -- CMD ARGS... add a local MCP server, e.g. ./claw add fetch -- uvx mcp-server-fetch
+#   ./claw add NAME --url URL      add a remote MCP server  [-H 'Authorization: Bearer ${KEY}']
+#   ./claw import [FILE]           paste/merge an MCP JSON snippet from any README (stdin if no file)
+#   ./claw remove NAME...          remove MCP servers
+#   ./claw list                    list the MCP servers in mcp.json
+#     (add/import/remove apply right away; pass --no-apply to only edit mcp.json)
+#
+#   ./claw dashboard               print the Control UI link (with its token)
+#   ./claw cli ARGS...             run the openclaw CLI, e.g. ./claw cli mcp status --verbose
+#   ./claw doctor                  check OpenClaw's config and probe every MCP server
+#   ./claw update                  pull the newest images and rebuild
+#   ./claw rotate-token            new Control UI token
+#   ./claw reset [--all]           wipe OpenClaw state and MCP caches (--all: the workspace too)
+#   ./claw compose ARGS...         docker compose with this project's files
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")"
+ROOT=$PWD
+
+say()  { printf '\033[1m%s\033[0m\n' "$*"; }
+warn() { printf '\033[33m%s\033[0m\n' "$*" >&2; }
+die()  { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+ctl()  { python3 -I "$ROOT/lib/clawctl.py" "$@"; }
+
+need_tools() {
+  command -v python3 >/dev/null || die "python3 is required"
+  command -v docker  >/dev/null || die "Docker is required: https://docs.docker.com/engine/install/"
+  docker info >/dev/null 2>&1   || die "can't talk to Docker. Is it running, and is your user in the docker group?"
+  docker compose version >/dev/null 2>&1 || die "Docker Compose v2 is required (the 'docker compose' plugin)"
+  local v; v=$(docker compose version --short 2>/dev/null | sed 's/^v//')
+  if [[ -n "$v" ]] && ! printf '2.24.0\n%s\n' "$v" | sort -V -C; then
+    die "Docker Compose $v is too old; 2.24 or newer is needed"
+  fi
+}
+
+# Containers run as you, so the files they create are yours
+export CLAW_UID CLAW_GID
+CLAW_UID=$(id -u); CLAW_GID=$(id -g)
+
+compose() {
+  local files=(-f compose.yml)
+  [[ -f .generated/compose.mcp.json ]] && files+=(-f .generated/compose.mcp.json)
+  docker compose --project-directory "$ROOT" --env-file .env "${files[@]}" "$@"
+}
+env_get() { ctl env-get "$1"; }
+running() { [[ -n "$(compose ps -q --status running openclaw 2>/dev/null)" ]]; }
+# openclaw CLI in a one-off container (works while the gateway is stopped)
+oc_run() { compose run --rm --no-deps -T --entrypoint node openclaw dist/index.js "$@"; }
+
+# ------------------------------------------------------------------ .env
+
+ensure_env() {
+  if [[ ! -f .env ]]; then
+    cp .env.example .env && chmod 600 .env
+    say "Created .env"
+  fi
+  chmod 600 .env
+  local model key provider
+  model=$(env_get OPENCLAW_MODEL)
+  key=$(env_get OPENCLAW_API_KEY)
+  if [[ -t 0 && -z "$key" && ! "${model%%/*}" =~ ^(ollama|lmstudio|vllm|sglang|llama-cpp)$ ]]; then
+    read -r -p "Model [${model:-openrouter/anthropic/claude-sonnet-5-5}]: " ans
+    model=${ans:-${model:-openrouter/anthropic/claude-sonnet-5-5}}
+    ctl env-set OPENCLAW_MODEL "$model"
+    read -r -s -p "API key for ${model%%/*} (input hidden, Enter to skip): " key; echo
+    [[ -n "$key" ]] && ctl env-set OPENCLAW_API_KEY "$key"
+  fi
+  [[ -n "$model" ]] || die "set OPENCLAW_MODEL in .env"
+  ctl env-default OPENCLAW_GATEWAY_PORT 18789
+  ctl env-default OPENCLAW_GATEWAY_TOKEN "$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+  ctl env-default MCP_PORT 8096
+  ctl env-default MCP_TOKEN "$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+  provider=${model%%/*}
+  [[ -n "$(env_get OPENCLAW_API_KEY)" || "$provider" =~ ^(ollama|lmstudio|vllm|sglang|llama-cpp)$ ]] \
+    || warn "OPENCLAW_API_KEY is empty: OpenClaw will start, but can't call $provider until you set it and re-run ./claw up"
+}
+
+prepare_dirs() {
+  mkdir -p data/openclaw data/secrets data/mcp/cache data/mcp/homes data/state
+  chmod 700 data/openclaw data/secrets   # OpenClaw refuses group/world-writable state
+}
+
+# ------------------------------------------------------------------ steps of `up`
+
+render() {
+  local out
+  out=$(ctl render) || exit 1
+  LOCAL=$(ctl names)
+  python3 -c 'import json,sys; r=json.loads(sys.argv[1])
+for k in ("local","remote","disabled"):
+    if r[k]: print(f"  {k:<9}", ", ".join(r[k]))' "$out"
+}
+
+build_images() {
+  say "Building the MCP runner image"
+  docker build ${PULL:+--pull} -q -t claw-mcp-base:local mcp >/dev/null
+}
+
+start_mcp() {
+  say "Starting MCP servers"
+  local svcs=(mcp-bridge) n
+  for n in $LOCAL; do svcs+=("mcp-$n"); done
+  compose up -d --build --remove-orphans "${svcs[@]}"
+  # The bridge reads its routes only on start
+  local h; h=$(ctl hash "$(cat .generated/Caddyfile)")
+  if [[ "$h" != "$(cat data/state/caddy.hash 2>/dev/null || true)" ]]; then
+    compose restart mcp-bridge >/dev/null && echo "$h" > data/state/caddy.hash
+  fi
+}
+
+wait_mcp() {
+  [[ -n "$LOCAL" ]] || return 0
+  local port token pending=() failed=() still code state
+  port=$(env_get MCP_PORT); token=$(env_get MCP_TOKEN)
+  # shellcheck disable=SC2206  # $LOCAL is a whitespace-separated list of plain names
+  pending=($LOCAL)
+  printf 'Waiting for MCP servers (the first start downloads packages)'
+  for _ in $(seq 1 120); do
+    [[ ${#pending[@]} -eq 0 ]] && break
+    printf '.'; sleep 2
+    still=()
+    for n in "${pending[@]}"; do
+      state=$(compose ps -a --format '{{.State}}' "mcp-$n" 2>/dev/null | head -1)
+      if [[ "$state" =~ ^(exited|dead|restarting)$ ]] || grep -q 'Skipping named server' <<< "$(compose logs --no-log-prefix "mcp-$n" 2>&1)"; then
+        failed+=("$n"); continue
+      fi
+      code=$(curl -s -o /dev/null -m 5 -w '%{http_code}' -H "Authorization: Bearer $token" \
+             "http://127.0.0.1:$port/servers/$n/mcp" || true)
+      [[ "$code" =~ ^(000|404|502|503|504)$ ]] && still+=("$n")
+    done
+    pending=("${still[@]+"${still[@]}"}")
+  done
+  echo
+  for n in "${failed[@]+"${failed[@]}"}"; do warn "  $n FAILED to start; see: ./claw logs mcp-$n"; done
+  for n in "${pending[@]+"${pending[@]}"}"; do warn "  $n is still starting; check: ./claw logs mcp-$n"; done
+  FAILED=("${failed[@]+"${failed[@]}"}")
+}
+
+onboard() {
+  # Runs OpenClaw's onboarding with no prompts when there is no config yet, or when the provider
+  # or key changed. data/state/onboard-key holds only a hash of them.
+  local model key provider choice key_flag override auth=() key_id
+  model=$(env_get OPENCLAW_MODEL); key=$(env_get OPENCLAW_API_KEY)
+  provider=${model%%/*}
+  case "$provider" in   # most providers use <provider>-api-key + --<provider>-api-key
+    anthropic)      choice=apiKey;             key_flag=--anthropic-api-key ;;
+    google|gemini)  choice=gemini-api-key;     key_flag=--gemini-api-key ;;
+    minimax)        choice=minimax-global-api; key_flag=--minimax-api-key ;;
+    ollama|lmstudio|vllm|sglang|llama-cpp) choice=$provider; key_flag= ;;
+    *)              choice=$provider-api-key;  key_flag=--$provider-api-key ;;
+  esac
+  override=$(env_get OPENCLAW_AUTH_CHOICE); choice=${override:-$choice}
+  if [[ -n "$key_flag" && -n "$key" ]]; then
+    auth=(--auth-choice "$choice" "$key_flag" "$key"); key_id=$(ctl hash "$choice" "$key")
+  elif [[ -z "$key_flag" ]]; then
+    auth=(--auth-choice "$choice"); key_id=$choice
+  else
+    auth=(--auth-choice skip); key_id=none
+  fi
+  if [[ -s data/openclaw/openclaw.json && "$key_id" == "$(cat data/state/onboard-key 2>/dev/null || true)" ]]; then
+    return 0
+  fi
+  say "Onboarding OpenClaw ($provider)"
+  rm -f data/openclaw/openclaw.json data/openclaw/openclaw.json.bak
+  oc_run onboard --non-interactive --accept-risk --mode local --flow manual "${auth[@]}" \
+    --gateway-auth token --gateway-token-ref-env OPENCLAW_GATEWAY_TOKEN \
+    --gateway-bind lan --gateway-port 18789 --workspace /workspace \
+    --no-install-daemon --skip-ui --skip-health \
+    --skip-channels --skip-search --skip-skills --skip-hooks
+  ( umask 077; echo "$key_id" > data/state/onboard-key )
+}
+
+register() {
+  say "Connecting OpenClaw to the MCP servers"
+  compose run --rm --no-deps -T -v "$ROOT/.generated/register.sh:/claw/register.sh:ro" \
+    --entrypoint sh openclaw /claw/register.sh
+  cp .generated/managed.txt data/state/mcp-managed
+}
+
+start_openclaw() {
+  say "Starting OpenClaw"
+  compose up -d openclaw
+  local port; port=$(env_get OPENCLAW_GATEWAY_PORT)
+  printf 'Waiting for the gateway'
+  for _ in $(seq 1 60); do
+    curl -fsS -m 3 "http://127.0.0.1:$port/healthz" >/dev/null 2>&1 && { echo " ok"; return 0; }
+    printf '.'; sleep 2
+  done
+  echo; warn "The gateway hasn't answered yet; check: ./claw logs openclaw"
+}
+
+summary() {
+  local port mport; port=$(env_get OPENCLAW_GATEWAY_PORT); mport=$(env_get MCP_PORT)
+  echo
+  say "Ready"
+  echo "  Control UI   http://127.0.0.1:$port/   (./claw dashboard prints a link with the token)"
+  if [[ -n "$LOCAL" ]]; then
+    echo "  MCP bridge   http://127.0.0.1:$mport/servers/<name>/mcp   (header: Authorization: Bearer \$MCP_TOKEN)"
+  fi
+  [[ ${#FAILED[@]} -eq 0 ]] || warn "  Some MCP servers failed: ${FAILED[*]}"
+}
+
+cmd_up() {
+  need_tools
+  ensure_env
+  prepare_dirs
+  say "Reading mcp.json"
+  render
+  build_images
+  start_mcp
+  FAILED=()
+  wait_mcp
+  compose stop openclaw >/dev/null 2>&1 || true   # the running gateway locks its config
+  onboard
+  register
+  start_openclaw
+  summary
+}
+
+apply_after_edit() {
+  if [[ " $* " == *" --no-apply "* ]]; then
+    echo "mcp.json updated. Run ./claw up to apply."
+  else
+    cmd_up
+  fi
+}
+
+# ------------------------------------------------------------------ commands
+
+cmd=${1:-help}; shift || true
+case "$cmd" in
+  up)      [[ "${1:-}" == --pull ]] && PULL=1; cmd_up ;;
+  down)    need_tools; compose down --remove-orphans ;;
+  status)
+    need_tools; compose ps -a
+    echo; say "MCP servers (mcp.json)"; ctl list ;;
+  logs)    need_tools; if [[ $# -eq 0 ]]; then compose logs --tail 100; else compose logs "$@"; fi ;;
+  add|import|remove)
+    args=(); for a in "$@"; do [[ "$a" == --no-apply ]] || args+=("$a"); done
+    ctl "$cmd" "${args[@]+"${args[@]}"}"
+    apply_after_edit "$@" ;;
+  list)    ctl list ;;
+  dashboard)
+    need_tools
+    running || die "OpenClaw isn't running; start it with ./claw up"
+    compose exec -T openclaw node dist/index.js dashboard --no-open \
+      || echo "http://127.0.0.1:$(env_get OPENCLAW_GATEWAY_PORT)/   token: $(env_get OPENCLAW_GATEWAY_TOKEN)" ;;
+  cli)
+    need_tools
+    tty=(-T); [[ -t 0 && -t 1 ]] && tty=()
+    if running; then compose exec "${tty[@]}" openclaw node dist/index.js "$@"
+    else compose run --rm --no-deps "${tty[@]}" --entrypoint node openclaw dist/index.js "$@"; fi ;;
+  doctor)
+    need_tools
+    "$0" cli doctor || true
+    "$0" cli mcp doctor --probe ;;
+  update)
+    need_tools
+    compose pull openclaw mcp-bridge
+    PULL=1 cmd_up ;;
+  rotate-token)
+    need_tools
+    ctl env-set OPENCLAW_GATEWAY_TOKEN "$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+    compose up -d openclaw
+    echo "New token saved in .env (OPENCLAW_GATEWAY_TOKEN)." ;;
+  reset)
+    need_tools
+    what="OpenClaw's state (config, sessions, saved keys) and the MCP caches"
+    [[ "${1:-}" == --all ]] && what="$what, AND the workspace ($(env_get CLAW_WORKSPACE))"
+    read -r -p "Delete $what? Type yes: " ans
+    [[ "$ans" == yes ]] || { echo "Nothing deleted."; exit 0; }
+    compose down --remove-orphans || true
+    rm -rf data/openclaw data/secrets data/mcp data/state .generated
+    if [[ "${1:-}" == --all ]]; then
+      ws=$(python3 -I -c 'import sys; sys.path.insert(0, "lib"); import clawctl; print(clawctl.host_workspace(clawctl.read_env()))')
+      rm -rf "$ws"
+    fi
+    echo "Done. ./claw up sets everything up again (.env and mcp.json were kept)." ;;
+  compose) need_tools; compose "$@" ;;
+  help|-h|--help) sed -n '2,25s/^# \{0,1\}//p' "$0" ;;
+  *) warn "unknown command: $cmd"; sed -n '2,25s/^# \{0,1\}//p' "$0"; exit 1 ;;
+esac

@@ -1,0 +1,28 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test tools
+        run: pip install pytest shellcheck-py
+      - name: shellcheck
+        run: shellcheck -x claw
+      - name: Unit tests
+        run: python -m pytest -q tests
+      - name: Render the default mcp.json and validate the Compose files
+        run: |
+          cp .env.example .env
+          python3 lib/clawctl.py env-set OPENCLAW_GATEWAY_TOKEN ci-token
+          python3 lib/clawctl.py env-set MCP_TOKEN ci-token
+          python3 lib/clawctl.py render
+          docker compose --env-file .env -f compose.yml -f .generated/compose.mcp.json config -q
+      - name: Build the MCP runner image
+        run: docker build -t claw-mcp-base:local mcp

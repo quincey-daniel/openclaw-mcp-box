@@ -1,0 +1,40 @@
+# OpenClaw + the MCP bridge. Each MCP server's container is added from .generated/compose.mcp.json,
+# which ./claw writes from mcp.json. Use ./claw rather than calling docker compose directly
+# (./claw compose ARGS... runs docker compose with the right files).
+name: ${CLAW_PROJECT:-openclaw}
+
+services:
+  openclaw:
+    image: ${OPENCLAW_IMAGE:-ghcr.io/openclaw/openclaw:latest}
+    user: "${CLAW_UID:-1000}:${CLAW_GID:-1000}"
+    environment:
+      OPENCLAW_GATEWAY_TOKEN: ${OPENCLAW_GATEWAY_TOKEN:?run ./claw up}
+      MCP_TOKEN: ${MCP_TOKEN:?run ./claw up}        # mcp.servers entries send "Bearer ${MCP_TOKEN}"
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      XDG_CONFIG_HOME: /home/node/.config           # provider keys, kept in ./data/secrets
+    env_file:
+      - path: .generated/openclaw.env               # only the .env values remote MCP headers use
+        required: false
+    volumes:
+      - ./data/openclaw:/home/node/.openclaw
+      - ./data/secrets:/home/node/.config
+      - ${CLAW_WORKSPACE:-./data/workspace}:/workspace
+    ports:
+      - "${OPENCLAW_BIND:-127.0.0.1}:${OPENCLAW_GATEWAY_PORT:-18789}:18789"
+    command: ["node", "dist/index.js", "gateway", "--bind", "lan", "--port", "18789"]
+    init: true
+    restart: unless-stopped
+    networks: [claw]
+
+  # One port for every local MCP server: /servers/<name>/mcp (streamable HTTP) or /servers/<name>/sse
+  mcp-bridge:
+    image: caddy:2-alpine
+    volumes:
+      - ./.generated/Caddyfile:/etc/caddy/Caddyfile:ro
+    ports:
+      - "127.0.0.1:${MCP_PORT:-8096}:8096"          # other MCP clients on this machine
+    restart: unless-stopped
+    networks: [claw]
+
+networks:
+  claw: {}

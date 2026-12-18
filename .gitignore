@@ -1,0 +1,8 @@
+# Keys and settings
+.env
+# Written by ./claw from mcp.json + .env (contains keys)
+.generated/
+# OpenClaw state, saved provider keys, MCP caches, workspace
+data/
+__pycache__/
+.pytest_cache/
